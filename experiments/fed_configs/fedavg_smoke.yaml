@@ -1,0 +1,77 @@
+experiment:
+  name: fedavg_smoke
+  baseline: fedavg
+  model_name: lf_dnn
+  dataset_name: mosi
+  train_mode: regression
+  device: cuda:0
+  seed: 1234
+  num_workers: 0
+
+mmsa_overrides: {}
+
+model:
+  use_personalized_wrapper: false
+
+federated:
+  num_clients: 2
+  sample_ratio: 1.0
+  client_sample_ratio: 1.0
+  num_rounds: 1
+  local_epochs: 1
+  batch_size: 16
+  local_lr: 0.001
+  local_weight_decay: 0.0
+
+  partition_mode: iid
+  partition_seed: 1234
+  label_skew_alpha: 0.5
+  label_bins: 7
+
+  apply_modality_skew: true
+  modality_seed: 1234
+  modality_base_missing: 0.0
+  modality_skew_missing: 0.6
+
+  client_sampling_seed: 1234
+  noisy_client_ratio: 0.0
+  noisy_client_seed: 2234
+  noisy_label_std: 0.0
+
+evaluation:
+  primary_metric: MAE
+  higher_is_better: false
+  missing_modalities: [text, audio, vision]
+  valid_partition_seed: 1334
+  test_partition_seed: 1434
+
+algorithms:
+  fedprox: {mu: 0.01}
+  ditto: {ditto_lambda: 0.1}
+  reliability_weighted_fedavg:
+    mode: full
+    beta1: 1.0
+    beta2: 1.0
+    beta3: 1.0
+    reliability_weight_scale: 1.0
+    ema_decay: 0.9
+    val_max_batches: 1
+  up_admm_lite:
+    default_rho: 1.0
+    val_max_batches: 1
+    reliability:
+      mode: full
+      beta1: 1.0
+      beta2: 1.0
+      beta3: 1.0
+      eta: 0.2
+      rho_min: 0.1
+      rho_max: 10.0
+      use_ema: true
+      ema_decay: 0.9
+
+runtime:
+  output_root: results/fed_runs_smoke
+  log_level: INFO
+  save_checkpoints: true
+  save_personalized_checkpoints: true

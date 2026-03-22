@@ -5,6 +5,17 @@ import random
 from easydict import EasyDict as edict
 
 
+def _resolve_dataset_root_dir(config_all: dict) -> str:
+    dataset_root_dir = config_all['datasetCommonParams']['dataset_root_dir']
+    if os.path.exists(dataset_root_dir):
+        return dataset_root_dir
+
+    # Fall back to a repo-local datasets directory when the packaged default path
+    # is unavailable on the current machine.
+    local_dataset_root_dir = Path(__file__).resolve().parents[2] / "datasets"
+    return str(local_dataset_root_dir)
+
+
 def get_config_regression(
     model_name: str, dataset_name: str, config_file: str = ""
 ) -> dict:
@@ -38,7 +49,7 @@ def get_config_regression(
     config.update(dataset_args)
     config.update(model_common_args)
     config.update(model_dataset_args)
-    config['featurePath'] = os.path.join(config_all['datasetCommonParams']['dataset_root_dir'], config['featurePath'])
+    config['featurePath'] = os.path.join(_resolve_dataset_root_dir(config_all), config['featurePath'])
     config = edict(config) # use edict for backward compatibility with MMSA v1.0
 
     return config
@@ -87,7 +98,7 @@ def get_config_tune(
     config.update(model_common_args)
     config.update(model_dataset_args)
     config.update(model_debug_args)
-    config['featurePath'] = os.path.join(config_all['datasetCommonParams']['dataset_root_dir'], config['featurePath'])
+    config['featurePath'] = os.path.join(_resolve_dataset_root_dir(config_all), config['featurePath'])
     
 
     config = edict(config) # use edict for backward compatibility with MMSA v1.0

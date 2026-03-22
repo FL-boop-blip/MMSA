@@ -1072,4 +1072,66 @@
       "batch_size":[32,64,128]
     }
   }
+,
+  "up_admm_lite": {
+    "commonParams": {
+      "need_data_aligned": false,
+      "need_model_aligned": false,
+      "need_normalized": true,
+      "early_stop": 8,
+      "use_bert": false
+    },
+    "debugParams": {
+      "d_paras": [
+        "hidden_dims",
+        "text_out",
+        "fusion_dim",
+        "shared_hidden_dim",
+        "personalized_hidden_dim",
+        "dropouts",
+        "batch_size",
+        "fed_num_clients",
+        "fed_client_sample_ratio",
+        "fed_rounds",
+        "fed_local_epochs",
+        "learning_rate",
+        "weight_decay",
+        "admm_rho",
+        "reliability_scale"
+      ],
+      "hidden_dims": [[128, 32, 64], [128, 64, 64]],
+      "text_out": [128],
+      "fusion_dim": [128],
+      "shared_hidden_dim": [128],
+      "personalized_hidden_dim": [64],
+      "personalized_scale": [1.0],
+      "dropouts": [[0.2, 0.2, 0.2, 0.2]],
+      "enable_personalized_head": [true],
+      "enable_confidence_fusion": [true],
+      "confidence_temperature": [1.0],
+      "confidence_floor": [0.05],
+      "confidence_reg_weight": [0.01],
+      "batch_size": [64, 128],
+      "fed_num_clients": [8, 12],
+      "fed_client_sample_ratio": [0.5, 0.75],
+      "fed_partition_strategy": ["uniform"],
+      "fed_partition_alpha": [0.5],
+      "fed_seed": [2026],
+      "fed_rounds": [15, 20],
+      "fed_local_epochs": [1, 2],
+      "fed_eval_every": [1],
+      "learning_rate": [0.0005, 0.001],
+      "weight_decay": [0.0, 0.001],
+      "fed_learning_rate": [0.0005, 0.001],
+      "fed_weight_decay": [0.0, 0.001],
+      "fed_max_grad_norm": [1.0],
+      "enable_admm": [true],
+      "admm_rho": [0.05, 0.1, 0.2],
+      "enable_adaptive_rho": [true],
+      "reliability_scale": [0.5, 0.8],
+      "reliability_rho_min_factor": [0.5],
+      "reliability_rho_max_factor": [2.0],
+      "reliability_sample_size": [64]
+    }
+  }
 }

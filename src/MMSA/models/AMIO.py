@@ -28,6 +28,7 @@ class AMIO(nn.Module):
             'mmim': MMIM,
             'cenet': CENET,
             'almt': ALMT,
+            'up_admm_lite': UP_ADMM_LITE,
             # multi-task
             'mtfn': MTFN,
             'mlmf': MLMF,

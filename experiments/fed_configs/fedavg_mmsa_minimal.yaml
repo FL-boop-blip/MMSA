@@ -1,0 +1,29 @@
+# Minimal FedAvg config for MMSA-style repository.
+# This file drives the standalone federated simulator entrypoint.
+
+experiment:
+  model_name: lf_dnn
+  dataset_name: mosi
+  train_mode: regression
+  device: cuda:0
+  seed: 1111
+  num_workers: 0
+
+# Optional overrides applied on top of MMSA default regression config.
+mmsa_overrides: {}
+
+federated:
+  num_clients: 4
+  client_sample_ratio: 1.0
+  partition_seed: 1111
+  client_sampling_seed: 1111
+
+  num_rounds: 2
+  local_epochs: 1
+  batch_size: 64
+  local_lr: 0.001
+  local_weight_decay: 0.0
+
+  eval_split: test
+  key_eval: Loss
+  save_path: results/fedavg_mmsa_best.pth
