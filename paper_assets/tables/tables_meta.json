@@ -1,0 +1,25 @@
+{
+  "parsed_json": "/mnt/ssd1/ljs/MMSA/paper_assets/parsed/parsed_results.json",
+  "counts": {
+    "run_rows": 81,
+    "main_rows": 18,
+    "ablation_rows": 2,
+    "efficiency_rows": 12,
+    "warnings": 0
+  },
+  "eff_methods": [
+    "fedavg",
+    "ditto",
+    "reliability_weighted_fedavg",
+    "up_admm_lite"
+  ],
+  "warnings": [],
+  "paths": {
+    "main_csv": "/mnt/ssd1/ljs/MMSA/paper_assets/tables/tab_main_results.csv",
+    "main_tex": "/mnt/ssd1/ljs/MMSA/paper_assets/tables/tab_main_results.tex",
+    "ablation_csv": "/mnt/ssd1/ljs/MMSA/paper_assets/tables/tab_ablation_results.csv",
+    "ablation_tex": "/mnt/ssd1/ljs/MMSA/paper_assets/tables/tab_ablation_results.tex",
+    "efficiency_csv": "/mnt/ssd1/ljs/MMSA/paper_assets/tables/tab_efficiency_results.csv",
+    "efficiency_tex": "/mnt/ssd1/ljs/MMSA/paper_assets/tables/tab_efficiency_results.tex"
+  }
+}

@@ -1,0 +1,19 @@
+displayName: CH-SIMS
+labelTypes:
+- Multi-label Classification
+license:
+- MIT
+mediaTypes:
+- Video
+paperUrl: https://aclanthology.org/2020.acl-main.343.pdf
+publishDate: "2020"
+publishUrl: https://github.com/thuiar/MMSA
+publisher:
+- Tsinghua University
+- State Key Laboratory of Intelligent Technology and Systems, Chinese Academy of Sciences
+- Beijing National Research Center for Information Science and Technology
+tags:
+- Video clip
+taskTypes:
+- Video Classification
+- Sentiment Analysis

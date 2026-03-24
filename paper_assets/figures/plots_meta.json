@@ -1,0 +1,35 @@
+{
+  "parsed_json": "/mnt/ssd1/ljs/MMSA/paper_assets/parsed/parsed_results.json",
+  "counts": {
+    "run_rows": 81,
+    "robustness_points": 5,
+    "mechanism_entries": 1,
+    "efficiency_points": 12,
+    "robustness_figures": 1,
+    "mechanism_figures": 1,
+    "efficiency_figures": 1,
+    "warnings": 2
+  },
+  "eff_methods": [
+    "fedavg",
+    "ditto",
+    "reliability_weighted_fedavg",
+    "up_admm_lite"
+  ],
+  "warnings": [
+    "efficiency_context_no_valid_points: dataset=mosi,partition=label_skew",
+    "efficiency_context_no_valid_points: dataset=mosi,partition=modality_skew"
+  ],
+  "paths": {
+    "robustness_figures": [
+      "/mnt/ssd1/ljs/MMSA/paper_assets/figures/fig_robustness__missing_rate__mosi__average_test_metric.png"
+    ],
+    "mechanism_figures": [
+      "/mnt/ssd1/ljs/MMSA/paper_assets/figures/fig_mechanism_analysis.png"
+    ],
+    "efficiency_figures": [
+      "/mnt/ssd1/ljs/MMSA/paper_assets/figures/fig_efficiency_tradeoff__mosi__iid__mae.png"
+    ],
+    "efficiency_points_csv": "/mnt/ssd1/ljs/MMSA/paper_assets/figures/fig_efficiency_tradeoff_points.csv"
+  }
+}

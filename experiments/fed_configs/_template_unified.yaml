@@ -93,3 +93,9 @@ runtime:
   log_level: INFO
   save_checkpoints: true
   save_personalized_checkpoints: true
+
+analysis:
+  enabled: false
+  confidence_eval_split: test   # test | valid
+  max_confidence_samples_per_client: 128
+  reliability_split_quantile: 0.5

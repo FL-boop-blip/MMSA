@@ -1,0 +1,14 @@
+\begin{table}[t]
+\centering
+\small
+\begin{tabular}{llllc}
+\toprule
+Dataset & Partition & Ablation & Avg Metric & Worst-Client \\
+\midrule
+mosi & iid & A\_full\_model\_UP\_ADMM\_lite & 1.4289 $\pm$ 0.0000 & 1.4620 $\pm$ 0.0000 \\
+mosi & iid & E\_replace\_ADMM\_with\_rel\_weighted\_FedAvg & 1.2310 $\pm$ 0.0000 & 1.2923 $\pm$ 0.0000 \\
+\bottomrule
+\end{tabular}
+\caption{Ablation results (multi-seed mean $\pm$ std).}
+\label{tab:ablation_results}
+\end{table}

@@ -18,11 +18,14 @@ Design principles:
 from __future__ import annotations
 
 import argparse
+import csv
 import copy
 import json
 import logging
+import math
 import random
 import sys
+import time
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
@@ -31,6 +34,7 @@ from typing import Any, Callable, Dict, Iterable, List, Mapping, MutableMapping,
 import numpy as np
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 from torch import optim
 from torch.utils.data import DataLoader, Dataset, Subset
 
@@ -53,6 +57,17 @@ from federated import (
     estimate_reliability,
 )
 from models_fed import FedMultimodalModelWrapper, build_mmsa_backbone
+from mechanism_analysis import (
+    build_admm_residual_rows,
+    build_reliability_group_rows,
+    build_reliability_quality_rows,
+    build_rho_distribution_rows,
+    build_rho_evolution_rows,
+    compute_correlation,
+    dump_json,
+    extract_last_reliability_map,
+    write_rows_csv,
+)
 
 
 BASELINE_CHOICES = {
@@ -63,6 +78,173 @@ BASELINE_CHOICES = {
     "reliability_weighted_fedavg",
     "up_admm_lite",
 }
+
+
+ABLATION_DEFAULT_PROFILE = "A"
+
+
+ABLATION_PROFILE_ALIASES = {
+    "a": "A",
+    "a_full": "A",
+    "full": "A",
+    "full_model": "A",
+    "up_admm_lite": "A",
+    "b": "B",
+    "b_no_uncertainty": "B",
+    "remove_uncertainty_head": "B",
+    "c": "C",
+    "c_fixed_rho": "C",
+    "fixed_rho": "C",
+    "d": "D",
+    "d_no_personalized": "D",
+    "remove_personalized_head": "D",
+    "e": "E",
+    "e_rel_fedavg": "E",
+    "reliability_weighted_fedavg": "E",
+    "f": "F",
+    "f_confidence_only": "F",
+    "confidence_only": "F",
+}
+
+
+ABLATION_PROFILE_SPECS: Dict[str, Dict[str, Any]] = {
+    "A": {
+        "name": "A_full_model_UP_ADMM_lite",
+        "description": "Full UP-ADMM-lite (uncertainty head + adaptive rho + personalized head).",
+        "set": {
+            "experiment.baseline": "up_admm_lite",
+            "experiment.model_name": "up_admm_lite",
+            "mmsa_overrides.enable_uncertainty_head": True,
+            "mmsa_overrides.enable_confidence_fusion": True,
+            "mmsa_overrides.enable_personalized_head": True,
+            "algorithms.up_admm_lite.use_model_confidence": True,
+            "algorithms.up_admm_lite.reliability.mode": "full",
+        },
+    },
+    "B": {
+        "name": "B_remove_uncertainty_head",
+        "description": "Remove uncertainty head (disable confidence head/fusion; confidence signal fixed to constant proxy).",
+        "set": {
+            "experiment.baseline": "up_admm_lite",
+            "experiment.model_name": "up_admm_lite",
+            "mmsa_overrides.enable_uncertainty_head": False,
+            "mmsa_overrides.enable_confidence_fusion": False,
+            "mmsa_overrides.enable_personalized_head": True,
+            "algorithms.up_admm_lite.use_model_confidence": False,
+            "algorithms.up_admm_lite.reliability.mode": "full",
+        },
+    },
+    "C": {
+        "name": "C_fixed_rho",
+        "description": "Remove reliability-aware adaptive rho and use fixed rho.",
+        "set": {
+            "experiment.baseline": "up_admm_lite",
+            "experiment.model_name": "up_admm_lite",
+            "mmsa_overrides.enable_uncertainty_head": True,
+            "mmsa_overrides.enable_confidence_fusion": True,
+            "mmsa_overrides.enable_personalized_head": True,
+            "algorithms.up_admm_lite.use_model_confidence": True,
+            "algorithms.up_admm_lite.reliability.mode": "fixed",
+        },
+    },
+    "D": {
+        "name": "D_remove_personalized_head",
+        "description": "Disable personalized residual head and keep shared branch only.",
+        "set": {
+            "experiment.baseline": "up_admm_lite",
+            "experiment.model_name": "up_admm_lite",
+            "mmsa_overrides.enable_uncertainty_head": True,
+            "mmsa_overrides.enable_confidence_fusion": True,
+            "mmsa_overrides.enable_personalized_head": False,
+            "algorithms.up_admm_lite.use_model_confidence": True,
+            "algorithms.up_admm_lite.reliability.mode": "full",
+        },
+    },
+    "E": {
+        "name": "E_replace_ADMM_with_rel_weighted_FedAvg",
+        "description": "Replace ADMM with reliability-weighted FedAvg baseline.",
+        "set": {
+            "experiment.baseline": "reliability_weighted_fedavg",
+            "experiment.model_name": "up_admm_lite",
+            "mmsa_overrides.enable_uncertainty_head": True,
+            "mmsa_overrides.enable_confidence_fusion": True,
+            "mmsa_overrides.enable_personalized_head": False,
+            "algorithms.reliability_weighted_fedavg.mode": "full",
+            "algorithms.reliability_weighted_fedavg.use_model_confidence": True,
+        },
+    },
+    "F": {
+        "name": "F_confidence_only_reliability",
+        "description": "Use confidence-only reliability (without val-loss/cosine in reliability score).",
+        "set": {
+            "experiment.baseline": "up_admm_lite",
+            "experiment.model_name": "up_admm_lite",
+            "mmsa_overrides.enable_uncertainty_head": True,
+            "mmsa_overrides.enable_confidence_fusion": True,
+            "mmsa_overrides.enable_personalized_head": True,
+            "algorithms.up_admm_lite.use_model_confidence": True,
+            "algorithms.up_admm_lite.reliability.mode": "confidence_only",
+        },
+    },
+}
+
+
+def _canonicalize_ablation_profile(profile: str) -> str:
+    raw = str(profile).strip()
+    if not raw:
+        return ""
+    if raw.upper() in ABLATION_PROFILE_SPECS:
+        return raw.upper()
+
+    key = raw.lower().replace("-", "_").replace(" ", "_")
+    if key in ABLATION_PROFILE_ALIASES:
+        return ABLATION_PROFILE_ALIASES[key]
+
+    raise ValueError(
+        f"Unsupported ablation profile: {profile}. "
+        f"Expected one of {sorted(ABLATION_PROFILE_SPECS.keys())} or known aliases."
+    )
+
+
+def _apply_ablation_profile(cfg: MutableMapping[str, Any]) -> Dict[str, Any]:
+    ablation_cfg = cfg.setdefault("ablation", {})
+    enabled = bool(ablation_cfg.get("enabled", False))
+    raw_profile = str(ablation_cfg.get("profile", "")).strip()
+
+    if not enabled and not raw_profile:
+        return {"enabled": False}
+
+    profile = _canonicalize_ablation_profile(raw_profile or ABLATION_DEFAULT_PROFILE)
+    spec = ABLATION_PROFILE_SPECS[profile]
+
+    for dotted_key, value in spec.get("set", {}).items():
+        _set_dotted(cfg, dotted_key, value)
+
+    # Optional extra overrides from config for quick ablation variants.
+    extra_overrides = ablation_cfg.get("overrides", {})
+    if isinstance(extra_overrides, dict):
+        for dotted_key, value in extra_overrides.items():
+            _set_dotted(cfg, str(dotted_key), value)
+
+    ablation_name = str(ablation_cfg.get("name", spec["name"]))
+    ablation_description = str(ablation_cfg.get("description", spec["description"]))
+    ablation_tag = str(ablation_cfg.get("tag", profile))
+
+    ablation_cfg["enabled"] = True
+    ablation_cfg["profile"] = profile
+    ablation_cfg["name"] = ablation_name
+    ablation_cfg["description"] = ablation_description
+    ablation_cfg["tag"] = ablation_tag
+
+    # TODO(research): confirm whether ablation E should keep the same backbone as A-D/F for fairness.
+    return {
+        "enabled": True,
+        "profile": profile,
+        "name": ablation_name,
+        "description": ablation_description,
+        "tag": ablation_tag,
+    }
+
 
 
 @dataclass
@@ -85,6 +267,19 @@ def parse_args() -> argparse.Namespace:
         default="",
         help="Optional override for experiment.baseline",
     )
+    parser.add_argument(
+        "--output-root",
+        type=str,
+        default="",
+        help="Optional override for runtime.output_root",
+    )
+    parser.add_argument(
+        "--set",
+        action="append",
+        default=[],
+        metavar="KEY=VALUE",
+        help="Generic dotted-key config override, e.g. --set federated.partition_mode=label_skew",
+    )
     return parser.parse_args()
 
 
@@ -99,6 +294,49 @@ def load_yaml(path: str) -> Dict[str, Any]:
     if not isinstance(data, dict):
         raise ValueError(f"Config root must be a dict: {path}")
     return data
+
+
+def _parse_override_value(raw: str) -> Any:
+    value = str(raw).strip()
+    lower = value.lower()
+    if lower in {"true", "false"}:
+        return lower == "true"
+    if lower in {"none", "null"}:
+        return None
+
+    if value and ((value[0] == "[" and value[-1] == "]") or (value[0] == "{" and value[-1] == "}")):
+        try:
+            return json.loads(value)
+        except Exception:
+            pass
+
+    try:
+        if any(ch in value for ch in [".", "e", "E"]):
+            return float(value)
+        return int(value)
+    except ValueError:
+        return value
+
+
+def _set_dotted(cfg: MutableMapping[str, Any], dotted_key: str, value: Any) -> None:
+    parts = [p.strip() for p in dotted_key.split(".") if p.strip()]
+    if not parts:
+        raise ValueError(f"Invalid override key: {dotted_key}")
+
+    node: MutableMapping[str, Any] = cfg
+    for part in parts[:-1]:
+        if part not in node or not isinstance(node[part], dict):
+            node[part] = {}
+        node = node[part]
+    node[parts[-1]] = value
+
+
+def _apply_cli_overrides(cfg: MutableMapping[str, Any], overrides: Sequence[str]) -> None:
+    for item in overrides:
+        if "=" not in item:
+            raise ValueError(f"Override must be KEY=VALUE: {item}")
+        key, raw_value = item.split("=", 1)
+        _set_dotted(cfg, key.strip(), _parse_override_value(raw_value))
 
 
 def ensure_runtime_keys(args: MutableMapping[str, Any]) -> MutableMapping[str, Any]:
@@ -130,9 +368,59 @@ def _jsonable(obj: Any) -> Any:
         return [_jsonable(x) for x in obj]
     if isinstance(obj, (np.floating, np.integer)):
         return obj.item()
+    if isinstance(obj, float) and (math.isnan(obj) or math.isinf(obj)):
+        return None
     if isinstance(obj, Path):
         return str(obj)
     return obj
+
+
+SUMMARY_ROW_FIELDS = [
+    "run_name",
+    "seed",
+    "dataset",
+    "partition_mode",
+    "num_clients",
+    "sample_ratio",
+    "local_epochs",
+    "method_name",
+    "ablation_profile",
+    "ablation_name",
+    "method_ablation",
+    "primary_metric",
+    "average_test_metric",
+    "worst_client_metric",
+    "missing_modality_metric",
+    "noisy_client_robustness_metric",
+    "total_train_time_sec",
+    "avg_round_train_time_sec",
+    "avg_round_communication_params",
+    "total_communication_params",
+    "extra_params",
+    "gpu_peak_memory_bytes",
+    "rounds_to_best_val",
+    "best_validation_metric",
+    "run_dir",
+    "summary_json",
+]
+
+
+def _write_single_row_csv(path: Path, row: Mapping[str, Any], fieldnames: Sequence[str]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with open(path, "w", newline="", encoding="utf-8") as f:
+        writer = csv.DictWriter(f, fieldnames=list(fieldnames))
+        writer.writeheader()
+        writer.writerow({k: row.get(k, "") for k in fieldnames})
+
+
+def _append_row_csv(path: Path, row: Mapping[str, Any], fieldnames: Sequence[str]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    file_exists = path.exists()
+    with open(path, "a", newline="", encoding="utf-8") as f:
+        writer = csv.DictWriter(f, fieldnames=list(fieldnames))
+        if not file_exists:
+            writer.writeheader()
+        writer.writerow({k: row.get(k, "") for k in fieldnames})
 
 
 def _clone_state_dict(state_dict: Mapping[str, torch.Tensor]) -> Dict[str, torch.Tensor]:
@@ -167,6 +455,175 @@ def _sub_state_dict(a: Mapping[str, torch.Tensor], b: Mapping[str, torch.Tensor]
     return {k: a[k] - b[k] for k in a.keys() if k in b}
 
 
+def _state_numel(state: Mapping[str, torch.Tensor]) -> int:
+    total = 0
+    for value in state.values():
+        if torch.is_tensor(value):
+            total += int(value.numel())
+    return int(total)
+
+
+def _finite_mean(values: Sequence[float]) -> float:
+    finite = [float(x) for x in values if math.isfinite(float(x))]
+    if not finite:
+        return float("nan")
+    return float(np.mean(finite))
+
+
+class SimpleEfficiencyProfiler:
+    """Lightweight runtime/communication profiler for federated loops."""
+
+    def __init__(self, method_name: str, device: torch.device, logger: Optional[logging.Logger] = None):
+        self.method_name = str(method_name)
+        self.device = device
+        self.logger = logger
+
+        self._train_start = time.perf_counter()
+        self._current_round_idx: Optional[int] = None
+        self._current_round_start: Optional[float] = None
+
+        self.round_records: List[Dict[str, Any]] = []
+        self.extra_params: int = 0
+
+        self._gpu_peak_supported, self._gpu_peak_note = self._detect_gpu_peak_support()
+        if self._gpu_peak_supported:
+            self._reset_gpu_peak_stats()
+
+    def _detect_gpu_peak_support(self) -> Tuple[bool, str]:
+        try:
+            if not isinstance(self.device, torch.device) or self.device.type != "cuda":
+                return False, "non_cuda_device"
+            if not torch.cuda.is_available():
+                return False, "cuda_unavailable"
+            if not hasattr(torch.cuda, "max_memory_allocated"):
+                return False, "no_max_memory_api"
+            return True, ""
+        except Exception:
+            return False, "gpu_peak_probe_failed"
+
+    def _reset_gpu_peak_stats(self) -> None:
+        if not self._gpu_peak_supported:
+            return
+        try:
+            if hasattr(torch.cuda, "reset_peak_memory_stats"):
+                torch.cuda.reset_peak_memory_stats(self.device)
+        except Exception as exc:
+            self._gpu_peak_supported = False
+            self._gpu_peak_note = f"gpu_peak_reset_failed:{type(exc).__name__}"
+
+    def _read_gpu_peak_bytes(self) -> Optional[int]:
+        if not self._gpu_peak_supported:
+            return None
+        try:
+            val = int(torch.cuda.max_memory_allocated(self.device))
+            return max(val, 0)
+        except Exception as exc:
+            self._gpu_peak_supported = False
+            self._gpu_peak_note = f"gpu_peak_read_failed:{type(exc).__name__}"
+            return None
+
+    def begin_round(self, round_idx: int) -> None:
+        self._current_round_idx = int(round_idx)
+        self._current_round_start = time.perf_counter()
+        self._reset_gpu_peak_stats()
+
+    def end_round(
+        self,
+        communication_upload_params: int,
+        communication_download_params: int,
+        validation_primary_metric: float,
+    ) -> Dict[str, Any]:
+        if self._current_round_idx is None or self._current_round_start is None:
+            raise RuntimeError("Profiler round was not started")
+
+        elapsed = float(time.perf_counter() - self._current_round_start)
+        upload = int(max(int(communication_upload_params), 0))
+        download = int(max(int(communication_download_params), 0))
+        total_comm = int(upload + download)
+        val_metric = float(validation_primary_metric)
+        gpu_peak = self._read_gpu_peak_bytes()
+
+        record: Dict[str, Any] = {
+            "round": int(self._current_round_idx),
+            "round_train_time_sec": elapsed,
+            "communication_upload_params": upload,
+            "communication_download_params": download,
+            "communication_total_params": total_comm,
+            "validation_primary_metric": val_metric,
+            "gpu_peak_memory_bytes": int(gpu_peak) if gpu_peak is not None else None,
+        }
+        self.round_records.append(record)
+
+        if self.logger is not None:
+            gpu_text = "n/a"
+            if gpu_peak is not None:
+                gpu_text = f"{float(gpu_peak) / (1024.0 ** 2):.2f}MB"
+            val_text = f"{val_metric:.6f}" if math.isfinite(val_metric) else "nan"
+            self.logger.info(
+                "[profiler][%s] round=%d time=%.3fs comm(up/down/total)=%d/%d/%d val_metric=%s gpu_peak=%s",
+                self.method_name,
+                int(self._current_round_idx),
+                elapsed,
+                upload,
+                download,
+                total_comm,
+                val_text,
+                gpu_text,
+            )
+
+        self._current_round_idx = None
+        self._current_round_start = None
+        return record
+
+    def set_extra_params(self, extra_params: int) -> None:
+        self.extra_params = int(max(int(extra_params), 0))
+
+    def build_summary(self, primary_metric: str, higher_is_better: bool) -> Dict[str, Any]:
+        round_times = [float(r.get("round_train_time_sec", 0.0)) for r in self.round_records]
+        total_train_time = float(sum(round_times)) if round_times else float(time.perf_counter() - self._train_start)
+
+        comm_round = [int(r.get("communication_total_params", 0)) for r in self.round_records]
+        total_comm = int(sum(comm_round))
+
+        valid_pairs: List[Tuple[int, float]] = []
+        for r in self.round_records:
+            metric = float(r.get("validation_primary_metric", float("nan")))
+            if math.isfinite(metric):
+                valid_pairs.append((int(r.get("round", 0)), metric))
+
+        best_round = 0
+        best_metric = float("nan")
+        if valid_pairs:
+            if bool(higher_is_better):
+                best_round, best_metric = max(valid_pairs, key=lambda x: x[1])
+            else:
+                best_round, best_metric = min(valid_pairs, key=lambda x: x[1])
+
+        gpu_peaks = [
+            int(r["gpu_peak_memory_bytes"])
+            for r in self.round_records
+            if r.get("gpu_peak_memory_bytes") is not None
+        ]
+        gpu_peak_max = int(max(gpu_peaks)) if gpu_peaks else None
+
+        return {
+            "method_name": self.method_name,
+            "primary_metric": str(primary_metric),
+            "higher_is_better": bool(higher_is_better),
+            "per_round": self.round_records,
+            "total_train_time_sec": float(total_train_time),
+            "avg_round_train_time_sec": float(np.mean(round_times)) if round_times else float("nan"),
+            "total_communication_params": int(total_comm),
+            "avg_round_communication_params": float(np.mean(comm_round)) if comm_round else float("nan"),
+            "extra_params": int(self.extra_params),
+            "gpu_peak_memory_bytes": int(gpu_peak_max) if gpu_peak_max is not None else None,
+            "gpu_peak_memory_available": bool(gpu_peak_max is not None),
+            "gpu_peak_memory_note": self._gpu_peak_note,
+            "best_validation_metric": float(best_metric) if math.isfinite(best_metric) else float("nan"),
+            "best_validation_round": int(best_round),
+            "rounds_to_best_val": int(best_round),
+        }
+
 def _setup_runtime_paths(cfg: Mapping[str, Any]) -> RuntimePaths:
     exp_cfg = cfg.get("experiment", {})
     fed_cfg = cfg.get("federated", {})
@@ -181,7 +638,12 @@ def _setup_runtime_paths(cfg: Mapping[str, Any]) -> RuntimePaths:
     clients = int(fed_cfg.get("num_clients", 4))
 
     now = datetime.now().strftime("%Y%m%d-%H%M%S")
+    ablation_cfg = cfg.get("ablation", {}) if isinstance(cfg.get("ablation", {}), dict) else {}
+    ablation_tag = str(ablation_cfg.get("tag", "")).strip()
+
     run_name = f"{now}_{dataset}_{model_name}_{baseline}_seed{seed}_C{clients}_R{rounds}_E{epochs}"
+    if ablation_tag:
+        run_name = f"{run_name}_AB{ablation_tag}"
 
     output_root = Path(run_cfg.get("output_root", "results/fed_runs"))
     run_dir = output_root / baseline / run_name
@@ -246,16 +708,25 @@ def _proxy_batch_confidence(
     preds: torch.Tensor,
     labels: torch.Tensor,
     train_mode: str,
+    use_model_confidence: bool = True,
 ) -> float:
     """Get lightweight confidence proxy for reliability-weighted baselines.
 
     Priority:
-    1) model-provided confidence fields
+    1) model-provided confidence fields (when enabled)
     2) fallback proxy from prediction quality
+
+    If ``use_model_confidence`` is disabled, returns a neutral constant (0.5).
+    This is used for ablations that remove uncertainty/confidence heads.
     """
+    if not bool(use_model_confidence):
+        return 0.5
+
     if isinstance(outputs, dict):
-        if "confidences" in outputs and torch.is_tensor(outputs["confidences"]):
-            return float(outputs["confidences"].detach().mean().item())
+        for key in ("Confidences", "confidences"):
+            if key in outputs and torch.is_tensor(outputs[key]):
+                return float(outputs[key].detach().mean().item())
+
         keys = [k for k in ("c_t", "c_a", "c_v") if k in outputs and torch.is_tensor(outputs[k])]
         if keys:
             vals = [float(outputs[k].detach().mean().item()) for k in keys]
@@ -351,6 +822,306 @@ def _evaluate_loader(
     return result
 
 
+
+def _collect_confidence_error_rows_for_model(
+    model: nn.Module,
+    dataloader: DataLoader,
+    device: torch.device,
+    train_mode: str,
+    client_id: int,
+    split_name: str,
+    max_samples: int,
+    use_model_confidence: bool,
+) -> List[Dict[str, Any]]:
+    """Collect per-sample confidence vs error/loss rows (optional mechanism analysis)."""
+    model.eval()
+    rows: List[Dict[str, Any]] = []
+    sample_idx = 0
+
+    with torch.no_grad():
+        for batch in dataloader:
+            if len(rows) >= int(max_samples):
+                break
+
+            text, audio, vision, labels = _prepare_batch(
+                batch=batch,
+                device=device,
+                train_mode=train_mode,
+                modality_drop=None,
+            )
+            outputs = model(text, audio, vision)
+            preds = _extract_prediction(outputs)
+
+            bs = int(labels.size(0))
+            if bs <= 0:
+                continue
+
+            conf_avg: Optional[torch.Tensor] = None
+            conf_t: Optional[torch.Tensor] = None
+            conf_a: Optional[torch.Tensor] = None
+            conf_v: Optional[torch.Tensor] = None
+
+            if bool(use_model_confidence) and isinstance(outputs, dict):
+                raw_conf = outputs.get("Confidences", None)
+                if torch.is_tensor(raw_conf):
+                    c = raw_conf.detach().float()
+                    if c.ndim == 1:
+                        c = c.view(-1, 1)
+                    if c.size(0) == bs:
+                        conf_avg = c.mean(dim=1)
+                        if c.size(1) >= 3:
+                            conf_t = c[:, 0]
+                            conf_a = c[:, 1]
+                            conf_v = c[:, 2]
+
+                if conf_avg is None:
+                    keys = [k for k in ("c_t", "c_a", "c_v") if k in outputs and torch.is_tensor(outputs[k])]
+                    if keys:
+                        parts = []
+                        for key in keys:
+                            cur = outputs[key].detach().float().view(bs, -1).mean(dim=1)
+                            parts.append(cur)
+                        stack = torch.stack(parts, dim=1)
+                        conf_avg = stack.mean(dim=1)
+                        if stack.size(1) >= 3:
+                            conf_t = stack[:, 0]
+                            conf_a = stack[:, 1]
+                            conf_v = stack[:, 2]
+
+            if conf_avg is None:
+                batch_conf = _proxy_batch_confidence(
+                    outputs=outputs,
+                    preds=preds,
+                    labels=labels,
+                    train_mode=train_mode,
+                    use_model_confidence=use_model_confidence,
+                )
+                conf_avg = torch.full((bs,), float(batch_conf), dtype=torch.float32, device=preds.device)
+
+            if str(train_mode).lower() == "classification":
+                logits = preds.detach()
+                true_cls = labels.detach().view(-1).long()
+                pred_cls = torch.argmax(logits, dim=-1)
+                abs_err = (pred_cls != true_cls).float()
+                sample_loss = F.cross_entropy(logits, true_cls, reduction="none")
+            else:
+                diff = torch.abs(preds.detach().view(-1) - labels.detach().view(-1))
+                abs_err = diff
+                sample_loss = diff
+
+            conf_avg_cpu = conf_avg.detach().view(-1).cpu()
+            abs_err_cpu = abs_err.detach().view(-1).cpu()
+            loss_cpu = sample_loss.detach().view(-1).cpu()
+            conf_t_cpu = conf_t.detach().view(-1).cpu() if conf_t is not None else None
+            conf_a_cpu = conf_a.detach().view(-1).cpu() if conf_a is not None else None
+            conf_v_cpu = conf_v.detach().view(-1).cpu() if conf_v is not None else None
+
+            for i in range(bs):
+                if len(rows) >= int(max_samples):
+                    break
+                rows.append(
+                    {
+                        "client_id": int(client_id),
+                        "split": str(split_name),
+                        "sample_index": int(sample_idx),
+                        "confidence": float(conf_avg_cpu[i].item()),
+                        "confidence_text": float(conf_t_cpu[i].item()) if conf_t_cpu is not None else float("nan"),
+                        "confidence_audio": float(conf_a_cpu[i].item()) if conf_a_cpu is not None else float("nan"),
+                        "confidence_vision": float(conf_v_cpu[i].item()) if conf_v_cpu is not None else float("nan"),
+                        "abs_error": float(abs_err_cpu[i].item()),
+                        "sample_loss": float(loss_cpu[i].item()),
+                    }
+                )
+                sample_idx += 1
+
+    return rows
+
+
+def _build_model_for_client_eval(
+    template_model: nn.Module,
+    device: torch.device,
+    shared_state: Optional[Mapping[str, torch.Tensor]] = None,
+    personalized_state: Optional[Mapping[str, torch.Tensor]] = None,
+    full_state: Optional[Mapping[str, torch.Tensor]] = None,
+) -> nn.Module:
+    model = copy.deepcopy(template_model).to(device)
+
+    if full_state:
+        model.load_state_dict(dict(full_state), strict=False)
+        return model
+
+    if shared_state:
+        if hasattr(model, "load_shared_state"):
+            model.load_shared_state(dict(shared_state), strict=False)
+        elif hasattr(model, "load_shared_state_dict"):
+            model.load_shared_state_dict(dict(shared_state))
+        else:
+            model.load_state_dict(dict(shared_state), strict=False)
+
+    if personalized_state:
+        if hasattr(model, "load_personalized_state"):
+            model.load_personalized_state(dict(personalized_state), strict=False)
+        elif hasattr(model, "load_personalized_state_dict"):
+            model.load_personalized_state_dict(dict(personalized_state))
+        else:
+            model.load_state_dict(dict(personalized_state), strict=False)
+
+    return model
+
+
+def _export_mechanism_analysis(
+    enabled: bool,
+    baseline: str,
+    runtime_paths: RuntimePaths,
+    analysis_cfg: Mapping[str, Any],
+    train_mode: str,
+    primary_metric: str,
+    higher_is_better: bool,
+    template_model: nn.Module,
+    device: torch.device,
+    client_valid_loaders: Mapping[int, DataLoader],
+    client_test_loaders: Mapping[int, DataLoader],
+    per_client_test: Mapping[int, Mapping[str, float]],
+    history: Sequence[Mapping[str, Any]],
+    model_context: Mapping[str, Any],
+) -> Dict[str, Any]:
+    if not bool(enabled):
+        return {"enabled": False}
+
+    analysis_dir = runtime_paths.run_dir / "analysis"
+    analysis_dir.mkdir(parents=True, exist_ok=True)
+
+    split_name = str(analysis_cfg.get("confidence_eval_split", "test")).strip().lower()
+    max_samples_per_client = int(analysis_cfg.get("max_confidence_samples_per_client", 128))
+    split_quantile = float(analysis_cfg.get("reliability_split_quantile", 0.5))
+    use_model_confidence = bool(model_context.get("use_model_confidence", True))
+
+    eval_loaders = client_valid_loaders if split_name == "valid" else client_test_loaders
+
+    mode = str(model_context.get("mode", ""))
+    confidence_rows: List[Dict[str, Any]] = []
+
+    for cid, loader in eval_loaders.items():
+        model = None
+        if mode == "global":
+            model = _build_model_for_client_eval(
+                template_model=template_model,
+                device=device,
+                shared_state=model_context.get("global_state", {}),
+            )
+        elif mode == "local_only":
+            local_states = model_context.get("local_states", {})
+            p_state = local_states.get(int(cid), {}) if isinstance(local_states, Mapping) else {}
+            model = _build_model_for_client_eval(
+                template_model=template_model,
+                device=device,
+                full_state=p_state,
+            )
+        elif mode == "personalized":
+            personal_states = model_context.get("personalized_states", {})
+            p_state = personal_states.get(int(cid), {}) if isinstance(personal_states, Mapping) else {}
+            model = _build_model_for_client_eval(
+                template_model=template_model,
+                device=device,
+                shared_state=model_context.get("shared_state", {}),
+                personalized_state=p_state,
+            )
+
+        if model is None:
+            continue
+
+        rows = _collect_confidence_error_rows_for_model(
+            model=model,
+            dataloader=loader,
+            device=device,
+            train_mode=train_mode,
+            client_id=int(cid),
+            split_name=split_name,
+            max_samples=max_samples_per_client,
+            use_model_confidence=use_model_confidence,
+        )
+        confidence_rows.extend(rows)
+
+    confidence_csv = analysis_dir / "confidence_error_samples.csv"
+    if confidence_rows:
+        write_rows_csv(confidence_csv, confidence_rows)
+
+    reliability_quality_rows = build_reliability_quality_rows(
+        history=history,
+        baseline=baseline,
+        per_client_metrics=per_client_test,
+        primary_metric=primary_metric,
+        higher_is_better=higher_is_better,
+    )
+    reliability_quality_csv = analysis_dir / "reliability_vs_quality.csv"
+    if reliability_quality_rows:
+        write_rows_csv(reliability_quality_csv, reliability_quality_rows)
+
+    rho_rows = build_rho_evolution_rows(history=history, baseline=baseline)
+    rho_csv = analysis_dir / "rho_evolution.csv"
+    if rho_rows:
+        write_rows_csv(rho_csv, rho_rows)
+
+    rho_dist_rows = build_rho_distribution_rows(rho_rows)
+    rho_dist_csv = analysis_dir / "rho_distribution_by_round.csv"
+    if rho_dist_rows:
+        write_rows_csv(rho_dist_csv, rho_dist_rows)
+
+    residual_rows = build_admm_residual_rows(history=history)
+    residual_csv = analysis_dir / "admm_residuals.csv"
+    if residual_rows:
+        write_rows_csv(residual_csv, residual_rows)
+
+    reliability_map = extract_last_reliability_map(history=history, baseline=baseline)
+    group_summary_rows, group_client_rows = build_reliability_group_rows(
+        per_client_metrics=per_client_test,
+        reliability_map=reliability_map,
+        primary_metric=primary_metric,
+        higher_is_better=higher_is_better,
+        split_quantile=split_quantile,
+    )
+
+    group_summary_csv = analysis_dir / "reliability_group_performance.csv"
+    group_clients_csv = analysis_dir / "reliability_group_clients.csv"
+    if group_summary_rows:
+        write_rows_csv(group_summary_csv, group_summary_rows)
+    if group_client_rows:
+        write_rows_csv(group_clients_csv, group_client_rows)
+
+    corr_conf_error = compute_correlation(confidence_rows, x_key="confidence", y_key="abs_error")
+    corr_conf_loss = compute_correlation(confidence_rows, x_key="confidence", y_key="sample_loss")
+    corr_rel_quality = compute_correlation(reliability_quality_rows, x_key="reliability", y_key="quality_score")
+
+    stats_payload = {
+        "baseline": str(baseline),
+        "split": split_name,
+        "max_confidence_samples_per_client": int(max_samples_per_client),
+        "num_confidence_rows": len(confidence_rows),
+        "num_reliability_quality_rows": len(reliability_quality_rows),
+        "num_rho_rows": len(rho_rows),
+        "num_residual_rows": len(residual_rows),
+        "num_group_rows": len(group_summary_rows),
+        "correlation_confidence_vs_abs_error": corr_conf_error,
+        "correlation_confidence_vs_sample_loss": corr_conf_loss,
+        "correlation_reliability_vs_quality": corr_rel_quality,
+    }
+    stats_path = analysis_dir / "mechanism_stats.json"
+    dump_json(stats_path, stats_payload)
+
+    return {
+        "enabled": True,
+        "analysis_dir": str(analysis_dir),
+        "confidence_error_csv": str(confidence_csv) if confidence_rows else "",
+        "reliability_quality_csv": str(reliability_quality_csv) if reliability_quality_rows else "",
+        "rho_evolution_csv": str(rho_csv) if rho_rows else "",
+        "rho_distribution_csv": str(rho_dist_csv) if rho_dist_rows else "",
+        "admm_residual_csv": str(residual_csv) if residual_rows else "",
+        "reliability_group_performance_csv": str(group_summary_csv) if group_summary_rows else "",
+        "reliability_group_clients_csv": str(group_clients_csv) if group_client_rows else "",
+        "stats_json": str(stats_path),
+        "stats": stats_payload,
+    }
+
 def _train_local_model(
     model: nn.Module,
     dataloader: DataLoader,
@@ -366,6 +1137,7 @@ def _train_local_model(
     noisy_seed: int = 0,
     round_idx: int = 0,
     client_id: int = 0,
+    use_model_confidence: bool = True,
 ) -> Dict[str, float]:
     model.train()
     optimizer = optim.Adam(
@@ -419,7 +1191,13 @@ def _train_local_model(
             total_samples += bs
             total_task_loss += float(task_loss.detach().item())
             total_loss += float(loss.detach().item())
-            total_conf += _proxy_batch_confidence(outputs, preds, labels, train_mode) * bs
+            total_conf += _proxy_batch_confidence(
+                outputs,
+                preds,
+                labels,
+                train_mode,
+                use_model_confidence=use_model_confidence,
+            ) * bs
             steps += 1
 
     avg_conf = (total_conf / float(total_samples)) if total_samples > 0 else 0.5
@@ -558,6 +1336,10 @@ def _evaluate_global_per_client(
         )
 
     missing_scores: Dict[str, float] = {}
+    local_states: Dict[int, Dict[str, torch.Tensor]] = {}
+    global_state: Dict[str, torch.Tensor] = {}
+    global_shared_state: Dict[str, torch.Tensor] = {}
+    personal_states: Dict[int, Dict[str, torch.Tensor]] = {}
     for modality in missing_modalities:
         vals = []
         for cid, loader in client_test_loaders.items():
@@ -598,12 +1380,17 @@ def _evaluate_personalized_states(
 
         if hasattr(model, "load_shared_state"):
             model.load_shared_state(dict(shared_state), strict=False)
+        elif hasattr(model, "load_shared_state_dict"):
+            model.load_shared_state_dict(dict(shared_state))
         else:
             model.load_state_dict(dict(shared_state), strict=False)
 
         p_state = client_personalized_states.get(int(cid), {})
-        if p_state and hasattr(model, "load_personalized_state"):
-            model.load_personalized_state(dict(p_state), strict=False)
+        if p_state:
+            if hasattr(model, "load_personalized_state"):
+                model.load_personalized_state(dict(p_state), strict=False)
+            elif hasattr(model, "load_personalized_state_dict"):
+                model.load_personalized_state_dict(dict(p_state))
 
         result = _evaluate_loader(
             model=model,
@@ -649,12 +1436,16 @@ def _run_local_only(
     eval_cfg: Mapping[str, Any],
     noisy_clients: Set[int],
     logger: logging.Logger,
+    primary_metric: str,
+    profiler: Optional[SimpleEfficiencyProfiler] = None,
 ) -> Tuple[Dict[int, Dict[str, torch.Tensor]], List[Dict[str, Any]]]:
     rounds = int(fed_cfg.get("num_rounds", 1))
     local_epochs = int(fed_cfg.get("local_epochs", 1))
     lr = float(fed_cfg.get("local_lr", 1e-3))
     wd = float(fed_cfg.get("local_weight_decay", 0.0))
+    noisy_std = float(fed_cfg.get("noisy_label_std", 0.0))
     noisy_seed = int(fed_cfg.get("noisy_client_seed", 2026))
+    use_model_confidence = bool(fed_cfg.get("use_model_confidence", True))
 
     states: Dict[int, Dict[str, torch.Tensor]] = {
         cid: _clone_state_dict(template_model.state_dict()) for cid in client_ids
@@ -662,6 +1453,9 @@ def _run_local_only(
     history: List[Dict[str, Any]] = []
 
     for round_idx in range(1, rounds + 1):
+        if profiler is not None:
+            profiler.begin_round(round_idx)
+
         round_logs = {}
         for cid in client_ids:
             model = copy.deepcopy(template_model).to(device)
@@ -679,15 +1473,31 @@ def _run_local_only(
                 noisy_seed=noisy_seed,
                 round_idx=round_idx,
                 client_id=cid,
+                use_model_confidence=use_model_confidence,
             )
             states[cid] = _clone_state_dict(model.state_dict())
             round_logs[cid] = local_log
 
         logger.info("[local_only] round=%d done", round_idx)
-        history.append({"round": round_idx, "client_logs": round_logs})
+
+        round_efficiency = None
+        if profiler is not None:
+            round_efficiency = profiler.end_round(
+                communication_upload_params=0,
+                communication_download_params=0,
+                validation_primary_metric=float("nan"),
+            )
+
+        history.append(
+            {
+                "round": round_idx,
+                "client_logs": round_logs,
+                "round_valid_primary_metric": float("nan"),
+                "efficiency": round_efficiency,
+            }
+        )
 
     return states, history
-
 
 def _run_fedavg_family(
     baseline: str,
@@ -703,6 +1513,8 @@ def _run_fedavg_family(
     algo_cfg: Mapping[str, Any],
     noisy_clients: Set[int],
     logger: logging.Logger,
+    primary_metric: str,
+    profiler: Optional[SimpleEfficiencyProfiler] = None,
 ) -> Tuple[Dict[str, torch.Tensor], List[Dict[str, Any]], Dict[int, Dict[str, float]]]:
     rounds = int(fed_cfg.get("num_rounds", 1))
     sample_ratio = float(fed_cfg.get("sample_ratio", fed_cfg.get("client_sample_ratio", 1.0)))
@@ -717,16 +1529,23 @@ def _run_fedavg_family(
     history: List[Dict[str, Any]] = []
     last_reliability_info: Dict[int, Dict[str, float]] = {}
 
+    use_model_confidence = bool(algo_cfg.get("use_model_confidence", True))
     mu = float(algo_cfg.get("mu", 0.0)) if baseline == "fedprox" else 0.0
 
     for round_idx in range(1, rounds + 1):
+        if profiler is not None:
+            profiler.begin_round(round_idx)
+
         selected = _sample_clients(client_ids, sample_ratio, sample_seed, round_idx)
 
         local_states: List[Dict[str, torch.Tensor]] = []
         local_weights: List[float] = []
         round_logs: Dict[int, Dict[str, float]] = {}
-
         local_updates: Dict[int, Dict[str, torch.Tensor]] = {}
+
+        round_upload_params = 0
+        round_download_params = int(len(selected) * _state_numel(global_state))
+        round_valid_values: List[float] = []
 
         for cid in selected:
             model = copy.deepcopy(template_model).to(device)
@@ -747,14 +1566,15 @@ def _run_fedavg_family(
                 noisy_seed=noisy_seed,
                 round_idx=round_idx,
                 client_id=cid,
+                use_model_confidence=use_model_confidence,
             )
 
             state_i = _clone_state_dict(model.state_dict())
             local_states.append(state_i)
             local_weights.append(float(max(local_log["num_samples"], 1)))
             local_updates[cid] = _sub_state_dict(state_i, global_state)
+            round_upload_params += _state_numel(state_i)
 
-            # quick client val-loss for reliability-weighted baseline
             val_result = _evaluate_loader(
                 model=model,
                 dataloader=client_valid_loaders[cid],
@@ -765,9 +1585,12 @@ def _run_fedavg_family(
                 max_batches=int(algo_cfg.get("val_max_batches", 1)),
             )
             local_log["val_loss"] = float(val_result.get("Loss", 0.0))
+            val_primary = float(val_result.get(primary_metric, float("nan")))
+            local_log["val_primary_metric"] = val_primary
+            if math.isfinite(val_primary):
+                round_valid_values.append(val_primary)
             round_logs[cid] = local_log
 
-        # Optional reliability-weighted FedAvg reweighting.
         reliability_info: Dict[int, Dict[str, float]] = {}
         if baseline == "reliability_weighted_fedavg":
             mode = str(algo_cfg.get("mode", "full"))
@@ -777,7 +1600,6 @@ def _run_fedavg_family(
             weight_scale = float(algo_cfg.get("reliability_weight_scale", 1.0))
             ema_decay = float(algo_cfg.get("ema_decay", 0.9))
 
-            # reference update for cosine
             ref = None
             for cid in selected:
                 u = local_updates[cid]
@@ -805,7 +1627,6 @@ def _run_fedavg_family(
                     mode=mode,
                 )
 
-                # Lightweight EMA on reliability-derived weight for stability.
                 prev_w = float(last_reliability_info.get(cid, {}).get("agg_weight", 1.0))
                 target_w = 1.0 + float(weight_scale) * float(reliability)
                 agg_weight = float(ema_decay) * prev_w + (1.0 - float(ema_decay)) * target_w
@@ -831,29 +1652,43 @@ def _run_fedavg_family(
             float(np.mean([round_logs[c]["avg_loss"] for c in selected])) if selected else 0.0,
         )
 
+        round_val_metric = _finite_mean(round_valid_values)
+        round_efficiency = None
+        if profiler is not None:
+            round_efficiency = profiler.end_round(
+                communication_upload_params=round_upload_params,
+                communication_download_params=round_download_params,
+                validation_primary_metric=round_val_metric,
+            )
+
         history.append(
             {
                 "round": round_idx,
                 "selected_clients": selected,
                 "client_logs": round_logs,
                 "reliability_info": reliability_info,
+                "round_valid_primary_metric": round_val_metric,
+                "efficiency": round_efficiency,
             }
         )
 
     return global_state, history, last_reliability_info
 
-
 def _run_ditto(
     template_model: nn.Module,
     client_ids: Sequence[int],
     client_train_loaders: Mapping[int, DataLoader],
+    client_valid_loaders: Mapping[int, DataLoader],
     device: torch.device,
     train_mode: str,
     criterion: nn.Module,
+    metric_fn: Callable[[torch.Tensor, torch.Tensor], Dict[str, float]],
     fed_cfg: Mapping[str, Any],
     algo_cfg: Mapping[str, Any],
     noisy_clients: Set[int],
     logger: logging.Logger,
+    primary_metric: str,
+    profiler: Optional[SimpleEfficiencyProfiler] = None,
 ) -> Tuple[Dict[str, torch.Tensor], Dict[int, Dict[str, torch.Tensor]], List[Dict[str, Any]]]:
     rounds = int(fed_cfg.get("num_rounds", 1))
     sample_ratio = float(fed_cfg.get("sample_ratio", fed_cfg.get("client_sample_ratio", 1.0)))
@@ -865,6 +1700,7 @@ def _run_ditto(
     noisy_seed = int(fed_cfg.get("noisy_client_seed", 2026))
 
     ditto_lambda = float(algo_cfg.get("ditto_lambda", 0.1))
+    val_max_batches = int(algo_cfg.get("val_max_batches", 1))
 
     global_state = _clone_state_dict(template_model.state_dict())
     personal_states: Dict[int, Dict[str, torch.Tensor]] = {
@@ -874,13 +1710,19 @@ def _run_ditto(
     history: List[Dict[str, Any]] = []
 
     for round_idx in range(1, rounds + 1):
+        if profiler is not None:
+            profiler.begin_round(round_idx)
+
         selected = _sample_clients(client_ids, sample_ratio, sample_seed, round_idx)
         global_uploads = []
         global_weights = []
         logs = {}
 
+        round_upload_params = 0
+        round_download_params = int(len(selected) * _state_numel(global_state))
+        round_valid_values: List[float] = []
+
         for cid in selected:
-            # Step A: global branch for aggregation.
             global_local_model = copy.deepcopy(template_model).to(device)
             global_local_model.load_state_dict(global_state, strict=False)
             g_log = _train_local_model(
@@ -897,10 +1739,11 @@ def _run_ditto(
                 round_idx=round_idx,
                 client_id=cid,
             )
-            global_uploads.append(_clone_state_dict(global_local_model.state_dict()))
+            upload_state = _clone_state_dict(global_local_model.state_dict())
+            global_uploads.append(upload_state)
             global_weights.append(float(max(g_log["num_samples"], 1)))
+            round_upload_params += _state_numel(upload_state)
 
-            # Step B: personalized branch regularized to current global model.
             personal_model = copy.deepcopy(template_model).to(device)
             personal_model.load_state_dict(personal_states[cid], strict=False)
             p_log = _train_local_model(
@@ -921,19 +1764,52 @@ def _run_ditto(
             )
             personal_states[cid] = _clone_state_dict(personal_model.state_dict())
 
+            val_result = _evaluate_loader(
+                model=personal_model,
+                dataloader=client_valid_loaders[cid],
+                device=device,
+                train_mode=train_mode,
+                criterion=criterion,
+                metric_fn=metric_fn,
+                max_batches=val_max_batches,
+            )
+            val_primary = float(val_result.get(primary_metric, float("nan")))
+            val_loss = float(val_result.get("Loss", 0.0))
+            if math.isfinite(val_primary):
+                round_valid_values.append(val_primary)
+
             logs[cid] = {
                 "global_branch_loss": g_log["avg_loss"],
                 "personal_branch_loss": p_log["avg_loss"],
                 "num_samples": g_log["num_samples"],
+                "val_loss": val_loss,
+                "val_primary_metric": val_primary,
             }
 
         global_state = _average_state_dict(global_uploads, global_weights)
 
         logger.info("[ditto] round=%d selected=%s", round_idx, selected)
-        history.append({"round": round_idx, "selected_clients": selected, "client_logs": logs})
+
+        round_val_metric = _finite_mean(round_valid_values)
+        round_efficiency = None
+        if profiler is not None:
+            round_efficiency = profiler.end_round(
+                communication_upload_params=round_upload_params,
+                communication_download_params=round_download_params,
+                validation_primary_metric=round_val_metric,
+            )
+
+        history.append(
+            {
+                "round": round_idx,
+                "selected_clients": selected,
+                "client_logs": logs,
+                "round_valid_primary_metric": round_val_metric,
+                "efficiency": round_efficiency,
+            }
+        )
 
     return global_state, personal_states, history
-
 
 def _run_up_admm_lite(
     template_model: nn.Module,
@@ -943,10 +1819,13 @@ def _run_up_admm_lite(
     device: torch.device,
     train_mode: str,
     criterion: nn.Module,
+    metric_fn: Callable[[torch.Tensor, torch.Tensor], Dict[str, float]],
     fed_cfg: Mapping[str, Any],
     admm_cfg: Mapping[str, Any],
     noisy_clients: Set[int],
     logger: logging.Logger,
+    primary_metric: str,
+    profiler: Optional[SimpleEfficiencyProfiler] = None,
 ) -> Tuple[Dict[str, torch.Tensor], Dict[int, Dict[str, torch.Tensor]], List[Dict[str, Any]]]:
     rounds = int(fed_cfg.get("num_rounds", 1))
     sample_ratio = float(fed_cfg.get("sample_ratio", fed_cfg.get("client_sample_ratio", 1.0)))
@@ -958,10 +1837,13 @@ def _run_up_admm_lite(
     wd = float(fed_cfg.get("local_weight_decay", 0.0))
 
     default_rho = float(admm_cfg.get("default_rho", 1.0))
+    use_model_confidence = bool(admm_cfg.get("use_model_confidence", True))
+    val_max_batches = int(admm_cfg.get("val_max_batches", 1))
 
-    # Initialize server with shared state from model/wrapper API.
     if hasattr(template_model, "get_shared_state"):
         init_shared_state = template_model.get_shared_state()
+    elif hasattr(template_model, "get_shared_state_dict"):
+        init_shared_state = template_model.get_shared_state_dict()
     else:
         init_shared_state = template_model.state_dict()
 
@@ -972,7 +1854,6 @@ def _run_up_admm_lite(
     )
 
     personalized_states: Dict[int, Dict[str, torch.Tensor]] = {cid: {} for cid in client_ids}
-
     history: List[Dict[str, Any]] = []
 
     def task_loss_fn(model: nn.Module, batch: Mapping[str, Any]) -> torch.Tensor:
@@ -996,21 +1877,42 @@ def _run_up_admm_lite(
             )
             outputs = model(text, audio, vision)
             preds = _extract_prediction(outputs)
-            return _proxy_batch_confidence(outputs, preds, labels, train_mode)
+            return _proxy_batch_confidence(
+                outputs,
+                preds,
+                labels,
+                train_mode,
+                use_model_confidence=use_model_confidence,
+            )
 
     for round_idx in range(1, rounds + 1):
+        if profiler is not None:
+            profiler.begin_round(round_idx)
+
         selected = _sample_clients(client_ids, sample_ratio, sample_seed, round_idx)
         uploads: Dict[int, Dict[str, torch.Tensor]] = {}
         metrics: Dict[int, Dict[str, float]] = {}
         client_logs: Dict[int, Dict[str, float]] = {}
 
+        round_upload_params = 0
+        round_download_params = 0
+        round_valid_values: List[float] = []
+
+        z_state_round = server.get_z_state()
+        z_numel = _state_numel(z_state_round)
+
         for cid in selected:
             local_model = copy.deepcopy(template_model).to(device)
 
-            # Restore client personalized state if wrapper supports it.
             p_state = personalized_states.get(cid, {})
-            if p_state and hasattr(local_model, "load_personalized_state"):
-                local_model.load_personalized_state(p_state, strict=False)
+            if p_state:
+                if hasattr(local_model, "load_personalized_state"):
+                    local_model.load_personalized_state(p_state, strict=False)
+                elif hasattr(local_model, "load_personalized_state_dict"):
+                    local_model.load_personalized_state_dict(p_state)
+
+            y_state = server.get_dual_state(cid)
+            round_download_params += int(z_numel + _state_numel(y_state))
 
             client = ADMMClient(
                 client_id=cid,
@@ -1024,26 +1926,44 @@ def _run_up_admm_lite(
                 model=local_model,
                 dataloader=client_train_loaders[cid],
                 task_loss_fn=task_loss_fn,
-                z_state=server.get_z_state(),
-                y_state=server.get_dual_state(cid),
+                z_state=z_state_round,
+                y_state=y_state,
                 rho_i=float(server.rho_dict[cid]),
                 confidence_fn=confidence_fn,
                 val_dataloader=client_valid_loaders[cid],
                 val_loss_fn=task_loss_fn,
-                val_max_batches=int(admm_cfg.get("val_max_batches", 1)),
+                val_max_batches=val_max_batches,
             )
 
             uploads[cid] = result.shared_state
             personalized_states[cid] = result.personalized_state
+            round_upload_params += _state_numel(result.shared_state)
+
+            val_result = _evaluate_loader(
+                model=local_model,
+                dataloader=client_valid_loaders[cid],
+                device=device,
+                train_mode=train_mode,
+                criterion=criterion,
+                metric_fn=metric_fn,
+                max_batches=val_max_batches,
+            )
+            val_primary = float(val_result.get(primary_metric, float("nan")))
+            if math.isfinite(val_primary):
+                round_valid_values.append(val_primary)
+
             metrics[cid] = {
                 "avg_confidence": float(result.avg_confidence if result.avg_confidence is not None else 0.5),
                 "val_loss": float(result.val_loss if result.val_loss is not None else 0.0),
+                "val_primary_metric": val_primary,
             }
             client_logs[cid] = {
                 "avg_task_loss": float(result.avg_task_loss),
                 "avg_aug_loss": float(result.avg_aug_loss),
                 "primal_residual": float(result.primal_residual),
                 "rho": float(result.rho_i),
+                "val_loss": float(val_result.get("Loss", 0.0)),
+                "val_primary_metric": val_primary,
             }
 
         reliability_cfg = admm_cfg.get("reliability", None)
@@ -1053,16 +1973,6 @@ def _run_up_admm_lite(
             reliability_cfg=reliability_cfg,
         )
 
-        history.append(
-            {
-                "round": round_idx,
-                "selected_clients": selected,
-                "mean_primal_residual": float(summary.mean_primal_residual),
-                "rho_update_info": summary.rho_update_info,
-                "client_logs": client_logs,
-            }
-        )
-
         logger.info(
             "[up_admm_lite] round=%d selected=%s primal_residual=%.6f",
             round_idx,
@@ -1070,13 +1980,49 @@ def _run_up_admm_lite(
             float(summary.mean_primal_residual),
         )
 
+        round_val_metric = _finite_mean(round_valid_values)
+        round_efficiency = None
+        if profiler is not None:
+            round_efficiency = profiler.end_round(
+                communication_upload_params=round_upload_params,
+                communication_download_params=round_download_params,
+                validation_primary_metric=round_val_metric,
+            )
+
+        history.append(
+            {
+                "round": round_idx,
+                "selected_clients": selected,
+                "mean_primal_residual": float(summary.mean_primal_residual),
+                "mean_dual_residual": float(summary.mean_dual_residual),
+                "z_shift_l2": float(summary.z_shift_l2),
+                "rho_update_info": summary.rho_update_info,
+                "rho_snapshot": {int(cid): float(server.rho_dict[int(cid)]) for cid in selected},
+                "client_logs": client_logs,
+                "round_valid_primary_metric": round_val_metric,
+                "efficiency": round_efficiency,
+            }
+        )
+
     final_shared_state = server.get_z_state()
     return final_shared_state, personalized_states, history
-
 
 def main() -> None:
     cli = parse_args()
     cfg = load_yaml(cli.config)
+
+    if cli.output_root:
+        cfg.setdefault("runtime", {})["output_root"] = str(cli.output_root)
+    if cli.set:
+        _apply_cli_overrides(cfg, cli.set)
+    if cli.baseline:
+        cfg.setdefault("experiment", {})["baseline"] = str(cli.baseline)
+
+    ablation_meta = _apply_ablation_profile(cfg)
+
+    # Keep explicit CLI baseline as highest-priority override.
+    if cli.baseline:
+        cfg.setdefault("experiment", {})["baseline"] = str(cli.baseline)
 
     exp_cfg = cfg.get("experiment", {})
     fed_cfg = cfg.get("federated", {})
@@ -1084,8 +2030,9 @@ def main() -> None:
     algo_cfg = cfg.get("algorithms", {})
     run_cfg = cfg.get("runtime", {})
     mmsa_overrides = cfg.get("mmsa_overrides", {})
+    analysis_cfg = cfg.get("analysis", {}) if isinstance(cfg.get("analysis", {}), dict) else {}
 
-    baseline = str(cli.baseline or exp_cfg.get("baseline", "fedavg")).strip().lower()
+    baseline = str(exp_cfg.get("baseline", "fedavg")).strip().lower()
     if baseline not in BASELINE_CHOICES:
         raise ValueError(f"Unsupported baseline: {baseline}. Choices={sorted(BASELINE_CHOICES)}")
 
@@ -1114,6 +2061,12 @@ def main() -> None:
 
     logger.info("run_name=%s", runtime_paths.run_name)
     logger.info("baseline=%s model=%s dataset=%s device=%s", baseline, model_name, dataset_name, device_str)
+    if bool(ablation_meta.get("enabled", False)):
+        logger.info(
+            "ablation profile=%s name=%s",
+            str(ablation_meta.get("profile", "")),
+            str(ablation_meta.get("name", "")),
+        )
 
     runtime_paths.config_snapshot_path.write_text(
         json.dumps(_jsonable(cfg), indent=2, ensure_ascii=False),
@@ -1186,11 +2139,24 @@ def main() -> None:
     missing_modalities = [str(x).lower() for x in eval_cfg.get("missing_modalities", ["text", "audio", "vision"])]
 
     template_model = _make_template_model(args, cfg).to(args["device"])
+    profiler = SimpleEfficiencyProfiler(method_name=baseline, device=args["device"], logger=logger)
 
     history: List[Dict[str, Any]] = []
     summary: Dict[str, Any] = {}
     per_client_test: Dict[int, Dict[str, float]] = {}
     missing_scores: Dict[str, float] = {}
+    local_states: Dict[int, Dict[str, torch.Tensor]] = {}
+    global_state: Dict[str, torch.Tensor] = {}
+    global_shared_state: Dict[str, torch.Tensor] = {}
+    personal_states: Dict[int, Dict[str, torch.Tensor]] = {}
+
+    mechanism_enabled = bool(analysis_cfg.get("enabled", False))
+    model_context: Dict[str, Any] = {
+        "mode": "",
+        "use_model_confidence": bool(fed_cfg.get("use_model_confidence", True)),
+    }
+    if mechanism_enabled:
+        logger.info("mechanism analysis enabled: %s", analysis_cfg)
 
     if baseline == "local_only":
         local_states, history = _run_local_only(
@@ -1206,7 +2172,15 @@ def main() -> None:
             eval_cfg=eval_cfg,
             noisy_clients=noisy_clients,
             logger=logger,
+            primary_metric=primary_metric,
+            profiler=profiler,
         )
+
+        model_context = {
+            "mode": "local_only",
+            "local_states": local_states,
+            "use_model_confidence": bool(fed_cfg.get("use_model_confidence", True)),
+        }
 
         for cid in client_ids:
             model = copy.deepcopy(template_model).to(args["device"])
@@ -1258,7 +2232,15 @@ def main() -> None:
             algo_cfg=algo_cfg.get(baseline, {}),
             noisy_clients=noisy_clients,
             logger=logger,
+            primary_metric=primary_metric,
+            profiler=profiler,
         )
+
+        model_context = {
+            "mode": "global",
+            "global_state": global_state,
+            "use_model_confidence": bool(algo_cfg.get(baseline, {}).get("use_model_confidence", True)),
+        }
 
         global_model = copy.deepcopy(template_model).to(args["device"])
         global_model.load_state_dict(global_state, strict=False)
@@ -1284,14 +2266,25 @@ def main() -> None:
             template_model=template_model,
             client_ids=client_ids,
             client_train_loaders=client_train_loaders,
+            client_valid_loaders=client_valid_loaders,
             device=args["device"],
             train_mode=train_mode,
             criterion=criterion,
+            metric_fn=metric_fn,
             fed_cfg=fed_cfg,
             algo_cfg=algo_cfg.get("ditto", {}),
             noisy_clients=noisy_clients,
             logger=logger,
+            primary_metric=primary_metric,
+            profiler=profiler,
         )
+
+        model_context = {
+            "mode": "personalized",
+            "shared_state": global_state,
+            "personalized_states": personal_states,
+            "use_model_confidence": bool(fed_cfg.get("use_model_confidence", True)),
+        }
 
         per_client_test, missing_scores = _evaluate_personalized_states(
             template_model=template_model,
@@ -1321,11 +2314,21 @@ def main() -> None:
             device=args["device"],
             train_mode=train_mode,
             criterion=criterion,
+            metric_fn=metric_fn,
             fed_cfg=fed_cfg,
             admm_cfg=algo_cfg.get("up_admm_lite", {}),
             noisy_clients=noisy_clients,
             logger=logger,
+            primary_metric=primary_metric,
+            profiler=profiler,
         )
+
+        model_context = {
+            "mode": "personalized",
+            "shared_state": global_shared_state,
+            "personalized_states": personal_states,
+            "use_model_confidence": bool(algo_cfg.get("up_admm_lite", {}).get("use_model_confidence", True)),
+        }
 
         per_client_test, missing_scores = _evaluate_personalized_states(
             template_model=template_model,
@@ -1349,6 +2352,25 @@ def main() -> None:
     else:
         raise RuntimeError(f"Unhandled baseline: {baseline}")
 
+    extra_params = 0
+    if baseline == "ditto":
+        extra_params = int(sum(_state_numel(state) for state in personal_states.values()))
+    elif baseline == "up_admm_lite":
+        shared_numel = _state_numel(global_shared_state)
+        personalized_numel = int(sum(_state_numel(state) for state in personal_states.values()))
+        extra_params = int(personalized_numel + int(num_clients) * shared_numel)
+
+    profiler.set_extra_params(extra_params)
+    efficiency_profile = profiler.build_summary(primary_metric=primary_metric, higher_is_better=higher_is_better)
+    logger.info(
+        "[profiler][%s] total_time=%.3fs total_comm=%d extra_params=%d best_val_round=%d",
+        baseline,
+        float(efficiency_profile.get("total_train_time_sec", float("nan"))),
+        int(efficiency_profile.get("total_communication_params", 0)),
+        int(efficiency_profile.get("extra_params", 0)),
+        int(efficiency_profile.get("best_validation_round", 0)),
+    )
+
     summary_metrics = _compute_summary_metrics(
         per_client_metrics=per_client_test,
         primary_metric=primary_metric,
@@ -1357,9 +2379,27 @@ def main() -> None:
         missing_modality_scores=missing_scores,
     )
 
+    mechanism_meta = _export_mechanism_analysis(
+        enabled=mechanism_enabled,
+        baseline=baseline,
+        runtime_paths=runtime_paths,
+        analysis_cfg=analysis_cfg,
+        train_mode=train_mode,
+        primary_metric=primary_metric,
+        higher_is_better=higher_is_better,
+        template_model=template_model,
+        device=args["device"],
+        client_valid_loaders=client_valid_loaders,
+        client_test_loaders=client_test_loaders,
+        per_client_test=per_client_test,
+        history=history,
+        model_context=model_context,
+    )
+
     final_payload = {
         "run_name": runtime_paths.run_name,
         "baseline": baseline,
+        "ablation": dict(ablation_meta),
         "primary_metric": primary_metric,
         "higher_is_better": higher_is_better,
         "summary": summary_metrics,
@@ -1371,8 +2411,56 @@ def main() -> None:
             "log_path": str(runtime_paths.log_path),
             "checkpoint_dir": str(runtime_paths.checkpoint_dir),
         },
+        "mechanism_analysis": mechanism_meta,
+        "efficiency": efficiency_profile,
     }
     final_payload.update(summary)
+
+    ablation_profile = str(ablation_meta.get("profile", "")) if bool(ablation_meta.get("enabled", False)) else ""
+    ablation_name = str(ablation_meta.get("name", "")) if bool(ablation_meta.get("enabled", False)) else ""
+    method_ablation = ablation_name if ablation_name else str(baseline)
+
+    sample_ratio = float(fed_cfg.get("sample_ratio", fed_cfg.get("client_sample_ratio", 1.0)))
+    record_row = {
+        "run_name": runtime_paths.run_name,
+        "seed": int(seed),
+        "dataset": str(dataset_name),
+        "partition_mode": str(fed_cfg.get("partition_mode", "iid")),
+        "num_clients": int(num_clients),
+        "sample_ratio": float(sample_ratio),
+        "local_epochs": int(fed_cfg.get("local_epochs", 1)),
+        "method_name": str(baseline),
+        "ablation_profile": ablation_profile,
+        "ablation_name": ablation_name,
+        "method_ablation": method_ablation,
+        "primary_metric": str(primary_metric),
+        "average_test_metric": float(summary_metrics.get("average_test_metric", float("nan"))),
+        "worst_client_metric": float(summary_metrics.get("worst_client_metric", float("nan"))),
+        "missing_modality_metric": float(summary_metrics.get("missing_modality_metric", float("nan"))),
+        "noisy_client_robustness_metric": float(summary_metrics.get("noisy_client_robustness_metric", float("nan"))),
+        "total_train_time_sec": float(efficiency_profile.get("total_train_time_sec", float("nan"))),
+        "avg_round_train_time_sec": float(efficiency_profile.get("avg_round_train_time_sec", float("nan"))),
+        "avg_round_communication_params": float(efficiency_profile.get("avg_round_communication_params", float("nan"))),
+        "total_communication_params": float(efficiency_profile.get("total_communication_params", float("nan"))),
+        "extra_params": float(efficiency_profile.get("extra_params", float("nan"))),
+        "gpu_peak_memory_bytes": float(efficiency_profile.get("gpu_peak_memory_bytes", float("nan"))) if efficiency_profile.get("gpu_peak_memory_bytes") is not None else float("nan"),
+        "rounds_to_best_val": int(efficiency_profile.get("rounds_to_best_val", 0)),
+        "best_validation_metric": float(efficiency_profile.get("best_validation_metric", float("nan"))),
+        "run_dir": str(runtime_paths.run_dir),
+        "summary_json": str(runtime_paths.metrics_path),
+    }
+    final_payload["record"] = record_row
+
+    per_run_csv = runtime_paths.metrics_path.parent / "summary_row.csv"
+    _write_single_row_csv(per_run_csv, record_row, SUMMARY_ROW_FIELDS)
+
+    global_summary_csv = Path(
+        run_cfg.get(
+            "summary_csv_path",
+            str(Path(run_cfg.get("output_root", "results/fed_runs")) / "summary_rows.csv"),
+        )
+    )
+    _append_row_csv(global_summary_csv, record_row, SUMMARY_ROW_FIELDS)
 
     runtime_paths.metrics_path.write_text(
         json.dumps(_jsonable(final_payload), indent=2, ensure_ascii=False),

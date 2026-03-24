@@ -1,0 +1,30 @@
+\begin{table}[t]
+\centering
+\small
+\begin{tabular}{llllc}
+\toprule
+Dataset & Partition & Method & Avg Metric & Worst-Client \\
+\midrule
+mosi & iid & personalized baseline & 1.1166 $\pm$ 0.2146 & 1.2699 $\pm$ 0.1975 \\
+mosi & iid & FedAvg & 1.1658 $\pm$ 0.1880 & 1.2695 $\pm$ 0.1524 \\
+mosi & iid & FedProx & 1.1936 $\pm$ 0.2287 & 1.3324 $\pm$ 0.2057 \\
+mosi & iid & Local Only & 1.2068 $\pm$ 0.0236 & 1.4757 $\pm$ 0.0711 \\
+mosi & iid & reliability-weighted FedAvg & 1.1355 $\pm$ 0.2300 & 1.2841 $\pm$ 0.2118 \\
+mosi & iid & UP-ADMM-lite & 1.2061 $\pm$ 0.2710 & 1.3086 $\pm$ 0.2552 \\
+mosi & label\_skew & personalized baseline & 1.0976 $\pm$ 0.0183 & 1.2390 $\pm$ 0.0229 \\
+mosi & label\_skew & FedAvg & 1.2220 $\pm$ 0.1812 & 1.3794 $\pm$ 0.1528 \\
+mosi & label\_skew & FedProx & 1.2095 $\pm$ 0.1879 & 1.3537 $\pm$ 0.1597 \\
+mosi & label\_skew & Local Only & 1.2666 $\pm$ 0.0089 & 1.7717 $\pm$ 0.0929 \\
+mosi & label\_skew & reliability-weighted FedAvg & 1.0438 $\pm$ 0.1308 & 1.2040 $\pm$ 0.1663 \\
+mosi & label\_skew & UP-ADMM-lite & 1.9761 $\pm$ 0.5178 & 2.1532 $\pm$ 0.5725 \\
+mosi & modality\_skew & personalized baseline & 1.0139 $\pm$ 0.0166 & 1.1616 $\pm$ 0.0417 \\
+mosi & modality\_skew & FedAvg & 0.9652 $\pm$ 0.0967 & 1.1005 $\pm$ 0.1121 \\
+mosi & modality\_skew & FedProx & 0.9310 $\pm$ 0.0458 & 1.0557 $\pm$ 0.0552 \\
+mosi & modality\_skew & Local Only & 1.1804 $\pm$ 0.0200 & 1.4005 $\pm$ 0.0655 \\
+mosi & modality\_skew & reliability-weighted FedAvg & 1.0042 $\pm$ 0.0510 & 1.1680 $\pm$ 0.0463 \\
+mosi & modality\_skew & UP-ADMM-lite & 0.9366 $\pm$ 0.0442 & 1.0634 $\pm$ 0.0589 \\
+\bottomrule
+\end{tabular}
+\caption{Main results (multi-seed mean $\pm$ std).}
+\label{tab:main_results}
+\end{table}

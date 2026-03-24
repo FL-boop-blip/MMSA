@@ -1,0 +1,65 @@
+runtime:
+  output_root: results/fed_runs/robustness_sweep
+  continue_on_error: false
+
+experiment:
+  datasets: [mosi]
+  seeds: [1111, 1112, 1113]
+  methods:
+    - fedavg
+    - personalized_baseline
+    - reliability_weighted_fedavg
+    - up_admm_lite
+
+  # Applied to every run in all sweeps.
+  common_overrides:
+    experiment.device: cuda:0
+    runtime.save_checkpoints: false
+    runtime.save_personalized_checkpoints: false
+
+sweeps:
+  missing_rate:
+    title: Missing Modality Rate Sweep
+    x_key: federated.modality_base_missing
+    x_label: Missing Modality Rate
+    y_metric: average_test_metric
+    y_label: Average Test Metric (MAE, lower is better)
+    grid:
+      federated.modality_base_missing: [0.1, 0.3, 0.5, 0.7]
+    fixed_overrides:
+      federated.partition_mode: iid
+      federated.apply_modality_skew: true
+      federated.noisy_client_ratio: 0.0
+      federated.noisy_label_std: 0.0
+      federated.label_skew_alpha: 0.5
+
+  noisy_client_ratio:
+    title: Noisy Client Ratio Sweep
+    x_key: federated.noisy_client_ratio
+    x_label: Noisy Client Ratio
+    y_metric: average_test_metric
+    y_label: Average Test Metric (MAE, lower is better)
+    grid:
+      federated.noisy_client_ratio: [0.0, 0.2, 0.4, 0.6]
+    fixed_overrides:
+      federated.partition_mode: iid
+      federated.apply_modality_skew: false
+      federated.modality_base_missing: 0.0
+      federated.label_skew_alpha: 0.5
+      # Needed to make noisy-client ratio meaningful.
+      federated.noisy_label_std: 0.5
+
+  label_skew_severity:
+    title: Label Skew Severity Sweep
+    x_key: federated.label_skew_alpha
+    x_label: Dirichlet Alpha (Lower = More Skew)
+    y_metric: average_test_metric
+    y_label: Average Test Metric (MAE, lower is better)
+    grid:
+      federated.label_skew_alpha: [1.0, 0.5, 0.1]
+    fixed_overrides:
+      federated.partition_mode: label_skew
+      federated.apply_modality_skew: false
+      federated.modality_base_missing: 0.0
+      federated.noisy_client_ratio: 0.0
+      federated.noisy_label_std: 0.0

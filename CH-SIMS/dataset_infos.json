@@ -1,0 +1,1 @@
+{"default": {"features": {"video_id": {"_type": "Value"}, "clip_id": {"_type": "Value"}, "text": {"_type": "Value"}, "label": {"_type": "Value"}, "annotation": {"_type": "Value"}, "mode": {"_type": "Value"}, "label_T": {"_type": "Value"}, "label_A": {"_type": "Value"}, "label_V": {"_type": "Value"}}, "splits": {"train": {"name": "train", "dataset_name": "CH-SIMS"}}}}

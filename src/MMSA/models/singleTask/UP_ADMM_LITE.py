@@ -41,6 +41,7 @@ class UP_ADMM_LITE(nn.Module):
 
         self.enable_personalized_head = bool(getattr(args, 'enable_personalized_head', True))
         self.enable_confidence_fusion = bool(getattr(args, 'enable_confidence_fusion', True))
+        self.enable_uncertainty_head = bool(getattr(args, 'enable_uncertainty_head', True))
 
         self.confidence_temperature = float(getattr(args, 'confidence_temperature', 1.0))
         self.confidence_floor = float(getattr(args, 'confidence_floor', 0.05))
@@ -65,13 +66,16 @@ class UP_ADMM_LITE(nn.Module):
         self.audio_projection = nn.Linear(audio_hidden, self.fusion_dim)
         self.video_projection = nn.Linear(video_hidden, self.fusion_dim)
 
-        self.confidence_heads = nn.ModuleDict(
-            {
-                't': nn.Linear(self.text_out, 1),
-                'a': nn.Linear(audio_hidden, 1),
-                'v': nn.Linear(video_hidden, 1),
-            }
-        )
+        if self.enable_uncertainty_head:
+            self.confidence_heads = nn.ModuleDict(
+                {
+                    't': nn.Linear(self.text_out, 1),
+                    'a': nn.Linear(audio_hidden, 1),
+                    'v': nn.Linear(video_hidden, 1),
+                }
+            )
+        else:
+            self.confidence_heads = None
 
         self.shared_head = nn.Sequential(
             nn.Dropout(self.head_dropout),
@@ -162,6 +166,15 @@ class UP_ADMM_LITE(nn.Module):
         return x.float()
 
     def _compute_confidence(self, feat_t, feat_a, feat_v):
+        if not self.enable_uncertainty_head or self.confidence_heads is None:
+            neutral = torch.full(
+                (feat_t.size(0), 1),
+                0.5,
+                device=feat_t.device,
+                dtype=feat_t.dtype,
+            )
+            return neutral, neutral.clone(), neutral.clone()
+
         logits_t = self.confidence_heads['t'](feat_t) / self.confidence_temperature
         logits_a = self.confidence_heads['a'](feat_a) / self.confidence_temperature
         logits_v = self.confidence_heads['v'](feat_v) / self.confidence_temperature

@@ -199,6 +199,11 @@ class ADMMClient:
         for _ in range(self.local_epochs):
             for batch in dataloader:
                 batch = self._move_batch_to_device(batch, self.device)
+                bs = self._infer_batch_size(batch)
+
+                # Some MMSA backbones use BatchNorm and fail on batch_size == 1 in train mode.
+                if bs < 2:
+                    continue
 
                 optimizer.zero_grad()
 
@@ -218,7 +223,6 @@ class ADMMClient:
 
                 optimizer.step()
 
-                bs = self._infer_batch_size(batch)
                 num_samples += bs
                 total_task += float(task_loss.detach().item())
                 total_aug += float(aug_loss.detach().item())

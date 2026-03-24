@@ -1,0 +1,24 @@
+\begin{table}[t]
+\centering
+\small
+\begin{tabular}{llllcc}
+\toprule
+Dataset & Partition & Method & Total Time (s) & Comm/Round & Extra Params \\
+\midrule
+mosi & iid & personalized baseline & 1.3867 $\pm$ 0.0000 & 4777784.0000 $\pm$ 0.0000 & 4777784.0000 $\pm$ 0.0000 \\
+mosi & iid & FedAvg & 0.8064 $\pm$ 0.0000 & 4777784.0000 $\pm$ 0.0000 & 0.0000 $\pm$ 0.0000 \\
+mosi & iid & reliability-weighted FedAvg & 0.7551 $\pm$ 0.0000 & 4777784.0000 $\pm$ 0.0000 & 0.0000 $\pm$ 0.0000 \\
+mosi & iid & UP-ADMM-lite & 1.0514 $\pm$ 0.0000 & 7166676.0000 $\pm$ 0.0000 & 4777784.0000 $\pm$ 0.0000 \\
+mosi & label\_skew & personalized baseline & - & - & - \\
+mosi & label\_skew & FedAvg & - & - & - \\
+mosi & label\_skew & reliability-weighted FedAvg & - & - & - \\
+mosi & label\_skew & UP-ADMM-lite & - & - & - \\
+mosi & modality\_skew & personalized baseline & - & - & - \\
+mosi & modality\_skew & FedAvg & - & - & - \\
+mosi & modality\_skew & reliability-weighted FedAvg & - & - & - \\
+mosi & modality\_skew & UP-ADMM-lite & - & - & - \\
+\bottomrule
+\end{tabular}
+\caption{Efficiency comparison (multi-seed mean $\pm$ std).}
+\label{tab:efficiency_results}
+\end{table}

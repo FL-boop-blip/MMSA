@@ -11,3 +11,5 @@ experiment.py
 benchmark
 result
 results
+datasets/
+CH-SIMS/raw/

@@ -16,6 +16,7 @@ from .admm import (
     ensure_dual_state,
     primal_residual_l2,
     scale_state_dict,
+    state_dict_l2_sq,
     sub_state_dict,
     zeros_like_state_dict,
 )
@@ -82,6 +83,8 @@ def update_dual_y(
 class ADMMRoundSummary:
     z_state: TensorState
     mean_primal_residual: float
+    mean_dual_residual: float = 0.0
+    z_shift_l2: float = 0.0
     rho_update_info: Optional[Dict[int, Dict[str, float]]] = None
 
 
@@ -266,7 +269,12 @@ class ADMMServer:
             - If None, keep current rho values unchanged (equivalent to fixed-rho behavior).
         """
         if not client_shared_states:
-            return ADMMRoundSummary(z_state=self.get_z_state(), mean_primal_residual=0.0)
+            return ADMMRoundSummary(
+                z_state=self.get_z_state(),
+                mean_primal_residual=0.0,
+                mean_dual_residual=0.0,
+                z_shift_l2=0.0,
+            )
 
         # Ensure dual states are aligned with incoming state keys.
         for cid, w_i in client_shared_states.items():
@@ -282,6 +290,8 @@ class ADMMServer:
                 **dict(reliability_cfg),
             )
 
+        z_old = clone_state_dict(self.z_state)
+
         z_new = update_global_z(
             client_shared_states=client_shared_states,
             dual_states={cid: self.dual_states[int(cid)] for cid in client_shared_states.keys()},
@@ -289,16 +299,23 @@ class ADMMServer:
         )
 
         residuals = []
+        z_shift = float(torch.sqrt(state_dict_l2_sq(sub_state_dict(z_new, z_old)) + 1e-12).item())
+        dual_residuals = []
+
         for cid, w_i in client_shared_states.items():
             rho_i = self.rho_dict[int(cid)]
             y_old = self.dual_states[int(cid)]
             self.dual_states[int(cid)] = update_dual_y(y_old, w_i, z_new, rho_i)
             residuals.append(primal_residual_l2(w_i, z_new))
+            dual_residuals.append(float(rho_i) * float(z_shift))
 
         self.z_state = clone_state_dict(z_new)
         mean_res = float(sum(residuals) / max(len(residuals), 1))
+        mean_dual = float(sum(dual_residuals) / max(len(dual_residuals), 1))
         return ADMMRoundSummary(
             z_state=self.get_z_state(),
             mean_primal_residual=mean_res,
+            mean_dual_residual=mean_dual,
+            z_shift_l2=float(z_shift),
             rho_update_info=rho_update_info,
         )

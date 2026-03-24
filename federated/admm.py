@@ -64,45 +64,43 @@ def state_dict_l2_sq(a: Mapping[str, torch.Tensor]) -> torch.Tensor:
 
 
 def get_model_shared_state(model: nn.Module) -> TensorState:
-    """Extract shared state from a model wrapper.
-
-    Preferred interface: model.get_shared_state().
-    Fallback: full model.state_dict().
-    """
+    """Extract shared state from model with wrapper/backbone aliases."""
     if hasattr(model, "get_shared_state"):
         return clone_state_dict(model.get_shared_state())
+    if hasattr(model, "get_shared_state_dict"):
+        return clone_state_dict(model.get_shared_state_dict())
     return clone_state_dict(model.state_dict())
 
 
 def load_model_shared_state(model: nn.Module, shared_state: Mapping[str, torch.Tensor], strict: bool = False) -> None:
-    """Load shared state into model wrapper.
-
-    Preferred interface: model.load_shared_state(...).
-    Fallback: model.load_state_dict(..., strict=False).
-    """
+    """Load shared state into model with wrapper/backbone aliases."""
     if hasattr(model, "load_shared_state"):
         model.load_shared_state(dict(shared_state), strict=strict)
-    else:
-        model.load_state_dict(dict(shared_state), strict=strict)
+        return
+    if hasattr(model, "load_shared_state_dict"):
+        model.load_shared_state_dict(dict(shared_state))
+        return
+    model.load_state_dict(dict(shared_state), strict=strict)
 
 
 def get_model_personalized_state(model: nn.Module) -> TensorState:
-    """Extract personalized/local-only state if wrapper supports it."""
+    """Extract personalized/local-only state if model supports it."""
     if hasattr(model, "get_personalized_state"):
         return clone_state_dict(model.get_personalized_state())
+    if hasattr(model, "get_personalized_state_dict"):
+        return clone_state_dict(model.get_personalized_state_dict())
     return {}
 
 
 def iter_shared_named_parameters(model: nn.Module) -> Iterable[Tuple[str, nn.Parameter]]:
-    """Iterate shared parameters for ADMM local objective.
-
-    Preferred interface: model.iter_shared_parameters().
-    Fallback: model.named_parameters().
-    """
+    """Iterate shared parameters for ADMM local objective."""
     if hasattr(model, "iter_shared_parameters"):
         yield from model.iter_shared_parameters()
-    else:
-        yield from model.named_parameters()
+        return
+    if hasattr(model, "iter_shared_named_parameters"):
+        yield from model.iter_shared_named_parameters()
+        return
+    yield from model.named_parameters()
 
 
 def augmented_lagrangian_term(
